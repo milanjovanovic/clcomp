@@ -107,7 +107,7 @@
 ;;; so we are not doing constant propagation across function calls and VOP calls
 ;;; but implementation will support that though
 
-(defparameter *debug-print-scc* t)
+(defparameter *debug-print-scc* nil)
 (defmacro sccp-debug-print (&rest rest)
   (let ((ev (gensym)))
     `(let((,ev (list ,@(mapcan (lambda (x) (list `',x x))
@@ -531,8 +531,6 @@
 		   (reads (first rw))
 		   (writes (second rw)))
 	      (declare (ignore writes))
-	      ;; (when (intersection constant-places writes)
-	      ;; 	(error "Unknown state"))
 	      (let ((reads-intersection (intersection constant-places reads)))
 		(when reads-intersection
 		  (sccp-debug-print "Rewriting IR" ir)
@@ -546,12 +544,12 @@
 		    (let* ((is-false-test (is-nil-constant (cssa::ssa-if-test ir)))
 			   (instr-block-index (ssa-graph-get-ir-block-index graph ir))
 			   (if-block (ssa-graph-get-block graph instr-block-index)))
-		      (cssa::ssa-block-fold-if if-block (not is-false-test)))))))))))))
+		      (cssa::ssa-block-fold-if if-block (not is-false-test) lambda-ssa))))))))))))
 
 (defun sccp-rewrite (lambda-ssa graph lattice-map)
   (declare (optimize debug))
   (let ((deleted-blocks (remove-unreachable-flow-edges lambda-ssa graph)))
-    ;; FIXME, remove blocks from lambda-ssa
+    (cssa::lambda-ssa-delete-blocks lambda-ssa deleted-blocks)
     (rewrite-instructions lambda-ssa  graph lattice-map)))
 
 (defun do-sccp (lambda-ssa)
@@ -590,20 +588,36 @@
     
     (sccp-rewrite lambda-ssa ssa-graph lattice-map)))
 
-
-
-#+nil
-(clcomp-compile nil '(lambda ()
-			      (let ((a 1)
-				    (b nil))
-				(if a
-				    (setf b 1)
-				    (setf b 1))
-				b)))
-
-;;; TODO
 ;;; DCE
+
+(defun collect-from-succ-block (path b lambda-ssa)
+  (declare (optimize debug))
+  (let ((predecessors (cssa::ssa-block-get-predecessors-blocks b lambda-ssa)))
+    (if predecessors
+        (let ((res nil))
+          (dolist (pb predecessors)
+            (let ((idx (cssa::ssa-block-index pb)))
+              (unless (member idx path)
+                (let ((paths (collect-from-succ-block (cons idx path) pb lambda-ssa)))
+                  (setf res (append res paths))))))
+          res)
+        (list path))))
+
+(defun collect-exit-paths (lambda-ssa)
+  (declare (optimize debug))
+  (let ((term-blocks (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
+        (res nil))
+    (dolist (tb term-blocks)
+      (let ((paths (collect-from-succ-block (list (cssa::ssa-block-index tb)) tb lambda-ssa)))
+        (setf res (append res paths))))
+    (print (list 'result res))
+    res))
+
+(defun do-adce (lambda-ssa)
+  (collect-exit-paths lambda-ssa ))
 
 
 ;;; TODO
 ;;; GVN
+
+

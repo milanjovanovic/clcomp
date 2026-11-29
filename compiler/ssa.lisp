@@ -110,7 +110,6 @@
 (defstruct (ir1-ssa-form-rw (:include ssa-form-rw)))
 (defstruct (ir1-ssa-receive-arguments (:include ir1-ssa-form-rw)) arg-count min-args restify binding)
 (defstruct (ir1-ssa-fun-call (:include ir1-ssa-form-rw)) fun return-values args tail)
-(defstruct (ir1-ssa-return (:include ir1-ssa-form-rw)))
 (defstruct (ir1-ssa-mv-return (:include ir1-ssa-form-rw)) return-value)
 
 
@@ -279,7 +278,19 @@
 
 (defun destroy-ssa-block (block lambda-ssa)
   (remhash (ssa-block-index block) (lambda-ssa-blocks-index lambda-ssa))
+  (remhash (ssa-block-order block) (lambda-ssa-block-order-index lambda-ssa))
   nil)
+
+(defun lambda-ssa-delete-blocks (lambda-ssa dblocks)
+  #.*fun-optimize-level*
+  (let ((bs (lambda-ssa-blocks lambda-ssa))
+	(new nil))
+    (dolist (b bs)
+      (if (find (ssa-block-index b) dblocks)
+	  (destroy-ssa-block b lambda-ssa)
+	  (push b new)))
+    (setf (lambda-ssa-blocks lambda-ssa) (reverse new))
+    (fill-blocks-ordering lambda-ssa)))
 
 (defparameter *fixup-symbol-counter* 0)
 (defun generate-fixup-symbol ()
@@ -302,6 +313,10 @@
     (dotimes (i n)
       (push (make-return-value-place :index i) rets))
     (reverse rets)))
+
+(defun return-ir-p (ir)
+  (or (typep ir 'ssa-return)
+      (typep ir 'ir1-ssa-mv-return)))
 
 (defun lambda-add-fixup (fixup lambda-ssa)
   (push fixup (lambda-ssa-fixups lambda-ssa)))
@@ -357,6 +372,11 @@
     (let ((b (lambda-ssa-get-block-by-order lambda-ssa order)))
       (when b
 	(return-from lambda-ssa-get-previous-order-block b)))))
+
+(defun lambda-ssa-is-next-block (lambda-ssa block-index next-block-index)
+  (let ((b (ssa-find-block-by-index lambda-ssa block-index))
+	(nb (ssa-find-block-by-index lambda-ssa next-block-index) ))
+    (= (+ 1 (ssa-block-order b)) (ssa-block-order nb))))
 
 (defun lambda-ssa-get-next-order-block (lambda-ssa sblock)
   (let ((maxord (apply #'max (clcomp::hash-keys (lambda-ssa-block-order-index lambda-ssa)))))
@@ -508,6 +528,7 @@
   (let ((last-instr (ssa-block-last-instruction ssa-block)))
     ;; if last instruction is IF we don't know what to do
     (assert (not (typep last-instr 'ssa-if)))
+    (assert (not (return-ir-p last-instr)))
     (if (or (typep last-instr 'ssa-go))
 	(setf (ssa-block-ssa ssa-block)
 	      (append (butlast (ssa-block-ssa ssa-block))
@@ -593,6 +614,8 @@
 	      (incf *ir-index-counter*))
 	    (break))
 	(if (ssa-block-ir-last-cons block)
+	    ;; NOTE just a stupid trick not to do O(n) when adding instruction
+	    ;; just add it to the last cons
 	    (progn
 	      (let ((new (cons ssa nil)))
 		(setf (cdr (ssa-block-ir-last-cons block)) new)
@@ -600,15 +623,33 @@
 	    (progn
 	      (setf (ssa-block-ir block) (cons ssa nil))
 	      (setf (ssa-block-ir-last-cons block) (ssa-block-ir block))))))
-  (when (typep ssa 'ssa-return)
+  (when (return-ir-p ssa)
     (setf (ssa-block-exit block) t)))
 
+(defun emit-ssa-ir (ssa block)
+  #.*fun-optimize-level*
+  (if (ssa-block-ir-last-cons block)
+      (progn
+	(let ((new (cons ssa nil)))
+	  (setf (cdr (ssa-block-ir-last-cons block)) new)
+	  (setf (ssa-block-ir-last-cons block) new)))
+      (progn
+	(setf (ssa-block-ssa block) (cons ssa nil))
+	(setf (ssa-block-ir-last-cons block) (ssa-block-ssa block)))))
+
 (defun emit-ir2-ssa (ssa block)
-  (push ssa (ssa-block-ssa block)))
+  (setf (ssa-form-index ssa) *ir-index-counter*)
+  (incf *ir-index-counter* 2)
+  (emit-ssa-ir ssa block))
 
 (defun finish-block-ir2 (block)
-  (setf (ssa-block-ssa block)
-	(reverse (ssa-block-ssa block))))
+  #.*fun-optimize-level*
+  ;; (setf (ssa-block-ssa block)
+  ;; 	(reverse (ssa-block-ssa block)))
+  ;; (setf (ssa-block-ir-last-cons block) (last (ssa-block-ssa block)))
+  ;; (when (return-ir-p (first (ssa-block-ir-last-cons block)))
+  ;;   (setf (ssa-block-exit block) t))
+  block)
 
 (defun emit-ir-first (ssa block)
   (error-if-touch-ir)
@@ -659,9 +700,9 @@
   (error-if-touch-ir)
   (setf (ssa-block-ir block) (butlast (ssa-block-ir block))))
 
-(defun remove-last-instruction (block)
-  (error-if-touch-ssa)
-  (setf (ssa-block-ssa block) (butlast (ssa-block-ssa block))))
+;; (defun remove-last-instruction (block)
+;;   (error-if-touch-ssa)
+;;   (setf (ssa-block-ssa block) (butlast (ssa-block-ssa block))))
 
 (defun emit-unwrap-bcell (from block lambda-ssa &optional to want-bcell)
   #.*fun-optimize-level*
@@ -985,6 +1026,7 @@
   (let* ((instructions (ssa-block-ssa block))
 	 (instr-stream (make-instr-stream :instructions instructions)))
     (setf (ssa-block-ssa block) nil)
+    (setf (ssa-block-ir-last-cons block) nil)
     (tagbody loop
        (lower-ir1-instruction (instr-stream-next instr-stream) instr-stream block lambda-ssa)
        (when (instr-stream-instructions instr-stream)
@@ -992,8 +1034,9 @@
     (finish-block-ir2 block)))
 
 (defun lower-ir1-lambda (lambda-ssa)
-  (dolist (block (lambda-ssa-blocks lambda-ssa))
-    (lower-ir1-block block lambda-ssa)))
+  (let ((*ir-index-counter* 0))
+    (dolist (block (lambda-ssa-blocks lambda-ssa))
+      (lower-ir1-block block lambda-ssa))))
 
 ;;; -----------------------------------------------------------------------------------------------------------
 
@@ -1943,79 +1986,79 @@
 
 (defun ssa-transform-block-ir (b lambda-ssa)
   #.*fun-optimize-level*
-  (let ((ssa-ir nil))
-    (dolist (ir (ssa-block-ir b))
-      (let ((irssa
-	      (typecase ir
-		(ssa-form-rw
-		 (etypecase ir
-		   ;; NOTE NOTE
-		   ;; with every IR we first need to transform read place
-		   (ssa-load (let ((read (transform-read (ssa-load-from ir) b lambda-ssa) ))
-			       (make-ssa-load :index (ssa-load-index ir)
-					      :to (transform-write (ssa-load-to ir) b lambda-ssa)
-					      :from read)))
-		   (ssa-value (make-ssa-value :index (ssa-value-index ir)
-					      :value (transform-read (ssa-value-value ir) b lambda-ssa)))
-		   (ssa-if (make-ssa-if :index (ssa-if-index ir)
-					:test (transform-read (ssa-if-test ir) b lambda-ssa)
-					:true-block (ssa-if-true-block ir)
-					:true-block-label (ssa-if-true-block-label ir)
-					:false-block-label (ssa-if-false-block-label ir)))
-		   (ssa-mvb-bind (make-ssa-mvb-bind
-				  :index (ssa-mvb-bind-index ir)
-				  :places (mapcar (lambda (p)
-						    (transform-write p b lambda-ssa))
-						  (ssa-mvb-bind-places ir))))
-		   (ssa-vop (let ((args (mapcar (lambda (p)
-						  (transform-read p b lambda-ssa))
-						(ssa-vop-args ir))))
-			      (make-ssa-vop
-			       :index (ssa-vop-index ir)
-			       :name (ssa-vop-name ir)
-			       :args args
-			       :return-values (mapcar (lambda (p)
-							(transform-write p b lambda-ssa))
-						      (ssa-vop-return-values ir)))))
+  ;; need to reset IR-LAST-CONS  because EMIT-SSA-IR uses it
+  (setf (ssa-block-ir-last-cons b) nil)
+  (dolist (ir (ssa-block-ir b))
+    (let ((irssa
+	    (typecase ir
+	      (ssa-form-rw
+	       (etypecase ir
+		 ;; NOTE NOTE
+		 ;; with every IR we first need to transform read place
+		 (ssa-load (let ((read (transform-read (ssa-load-from ir) b lambda-ssa) ))
+			     (make-ssa-load :index (ssa-load-index ir)
+					    :to (transform-write (ssa-load-to ir) b lambda-ssa)
+					    :from read)))
+		 (ssa-value (make-ssa-value :index (ssa-value-index ir)
+					    :value (transform-read (ssa-value-value ir) b lambda-ssa)))
+		 (ssa-if (make-ssa-if :index (ssa-if-index ir)
+				      :test (transform-read (ssa-if-test ir) b lambda-ssa)
+				      :true-block (ssa-if-true-block ir)
+				      :true-block-label (ssa-if-true-block-label ir)
+				      :false-block-label (ssa-if-false-block-label ir)))
+		 (ssa-mvb-bind (make-ssa-mvb-bind
+				:index (ssa-mvb-bind-index ir)
+				:places (mapcar (lambda (p)
+						  (transform-write p b lambda-ssa))
+						(ssa-mvb-bind-places ir))))
+		 (ssa-vop (let ((args (mapcar (lambda (p)
+						(transform-read p b lambda-ssa))
+					      (ssa-vop-args ir))))
+			    (make-ssa-vop
+			     :index (ssa-vop-index ir)
+			     :name (ssa-vop-name ir)
+			     :args args
+			     :return-values (mapcar (lambda (p)
+						      (transform-write p b lambda-ssa))
+						    (ssa-vop-return-values ir)))))
 
-		   (ir1-ssa-receive-arguments
-		    (make-ir1-ssa-receive-arguments :index (ssa-form-index ir)
-						    :min-args (ir1-ssa-receive-arguments-min-args ir)
-						    :arg-count (ir1-ssa-receive-arguments-arg-count ir)
-						    :restify (ir1-ssa-receive-arguments-restify ir)
-						    :binding (mapcar (lambda (p)
-								       (transform-write p b lambda-ssa))
-								     (ir1-ssa-receive-arguments-binding ir))))
-		   (ir1-ssa-fun-call
-		    (let ((args (mapcar (lambda (p)
-					  (transform-read p b lambda-ssa))
-					(ir1-ssa-fun-call-args ir))))
-		      (make-ir1-ssa-fun-call :index (ssa-form-index ir)
-					     :fun (ir1-ssa-fun-call-fun ir)
-					     :args args
-					     :tail (ir1-ssa-fun-call-tail ir)
-					     :return-values (typecase (ir1-ssa-fun-call-return-values ir)
-							      (mvb-place
-							       (make-mvb-place
-								:var-places (mapcar (lambda (p)
-										      (transform-write p b lambda-ssa))
-										    (mvb-place-var-places
-										     (ir1-ssa-fun-call-return-values ir)))))
-							      (t (transform-write
-								  (ir1-ssa-fun-call-return-values ir) b lambda-ssa))))))
-		   (ir1-ssa-mv-return
-		    (make-ir1-ssa-mv-return :index (ssa-form-index ir)
-					    :return-value
-					    (typecase (ir1-ssa-mv-return-return-value ir)
-					      (mvb-place
-					       (make-mvb-place
-						:var-places (mapcar (lambda (p)
-								      (transform-read p b lambda-ssa))
-								    (mvb-place-var-places (ir1-ssa-mv-return-return-value ir)))))
-					      (t (transform-read (ir1-ssa-mv-return-return-value ir) b lambda-ssa)))))))
-		(t ir))))
-	(push irssa ssa-ir)))
-    (setf (ssa-block-ssa b) (reverse ssa-ir))))
+		 (ir1-ssa-receive-arguments
+		  (make-ir1-ssa-receive-arguments :index (ssa-form-index ir)
+						  :min-args (ir1-ssa-receive-arguments-min-args ir)
+						  :arg-count (ir1-ssa-receive-arguments-arg-count ir)
+						  :restify (ir1-ssa-receive-arguments-restify ir)
+						  :binding (mapcar (lambda (p)
+								     (transform-write p b lambda-ssa))
+								   (ir1-ssa-receive-arguments-binding ir))))
+		 (ir1-ssa-fun-call
+		  (let ((args (mapcar (lambda (p)
+					(transform-read p b lambda-ssa))
+				      (ir1-ssa-fun-call-args ir))))
+		    (make-ir1-ssa-fun-call :index (ssa-form-index ir)
+					   :fun (ir1-ssa-fun-call-fun ir)
+					   :args args
+					   :tail (ir1-ssa-fun-call-tail ir)
+					   :return-values (typecase (ir1-ssa-fun-call-return-values ir)
+							    (mvb-place
+							     (make-mvb-place
+							      :var-places (mapcar (lambda (p)
+										    (transform-write p b lambda-ssa))
+										  (mvb-place-var-places
+										   (ir1-ssa-fun-call-return-values ir)))))
+							    (t (transform-write
+								(ir1-ssa-fun-call-return-values ir) b lambda-ssa))))))
+		 (ir1-ssa-mv-return
+		  (make-ir1-ssa-mv-return :index (ssa-form-index ir)
+					  :return-value
+					  (typecase (ir1-ssa-mv-return-return-value ir)
+					    (mvb-place
+					     (make-mvb-place
+					      :var-places (mapcar (lambda (p)
+								    (transform-read p b lambda-ssa))
+								  (mvb-place-var-places (ir1-ssa-mv-return-return-value ir)))))
+					    (t (transform-read (ir1-ssa-mv-return-return-value ir) b lambda-ssa)))))))
+	      (t ir))))
+      (emit-ssa-ir irssa b))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; remove not needed PHI in a case of irreducible loop
@@ -2232,7 +2275,7 @@
       graphs)))
 
 (defun optimize-redundant-phis (lambda-ssa)
-  (declare (optimize (debug 3)))
+  #.*fun-optimize-level*
   (let* ((phis (collect-maybe-redundant-phis lambda-ssa))
 	 (phc (make-places-connections phis))
 	 ;; FIXME, this is not topological sort, see paper
@@ -2420,22 +2463,31 @@
 	(debug-blocks-print "REMOVE-NOT-ACCESSIBLE-BLOCKS: What, Removing again block: " (ssa-block-index block))
 	(destroy-ssa-block block lambda-ssa)))))
 
-(defun ssa-block-fold-if (block test-value)
+;;; FIXME, here we can insert SSA-GO even if block is successor
+(defun ssa-block-fold-if (block test-value lambda-ssa)
   #.*fun-optimize-level*
   (let ((last-instr (ssa-block-last-instruction block)))
     (assert (ssa-if-p last-instr))
     (let ((succ (ssa-block-succ block)))
       (if test-value
 	  (progn
-	    (setf (car (ssa-block-ir-last-cons block))
-		  (make-ssa-go :label (ssa-if-true-block-label last-instr) :index (ssa-form-index last-instr)))
-	    (setf (ssa-block-succ block) nil)
-	    (setf (ssa-block-uncond-jump block) nil))
+	    (if (lambda-ssa-is-next-block lambda-ssa (ssa-block-index block)
+					  (ssa-block-cond-jump block))
+		(progn
+		  (setf (car (ssa-block-ir-last-cons block))
+			(make-ssa-nop :index (ssa-form-index last-instr)))
+		  (setf (ssa-block-succ block) (ssa-block-cond-jump block))
+		  (setf (ssa-block-cond-jump block) nil)
+		  (setf (ssa-block-uncond-jump block) nil))
+		(progn
+		  (setf (car (ssa-block-ir-last-cons block))
+			(make-ssa-go :label (ssa-if-true-block-label last-instr) :index (ssa-form-index last-instr)))
+		  (setf (ssa-block-succ block) nil)
+		  (setf (ssa-block-uncond-jump block) nil))))
 	  (progn
 	    (setf (ssa-block-cond-jump block) nil)
 	    (if succ
 		(progn
-		  ;; no need for SSA-GO here, it's just a fall through
 		  (assert (ssa-block-cond-jump block))
 		  (assert (null (ssa-block-uncond-jump block)))
 		  (setf (car (ssa-block-ir-last-cons block))
@@ -2443,8 +2495,19 @@
 		(progn
 		  (assert (ssa-block-uncond-jump block))
 		  (assert (ssa-block-cond-jump block))
-		  (setf (car (ssa-block-ir-last-cons block))
-			(make-ssa-go :label (ssa-if-false-block-label last-instr) :index (ssa-form-index last-instr))))))))))
+		  (if (lambda-ssa-is-next-block lambda-ssa (ssa-block-index block)
+						(ssa-block-uncond-jump block))
+		      (progn
+			(setf (car (ssa-block-ir-last-cons block))
+			      (make-ssa-nop :index (ssa-form-index last-instr)))
+			(setf (ssa-block-succ block) (ssa-block-uncond-jump block))
+			(setf (ssa-block-cond-jump block) nil)
+			(setf (ssa-block-uncond-jump block) nil))
+		      (progn
+			(setf (car (ssa-block-ir-last-cons block))
+			      (make-ssa-go :label (ssa-if-false-block-label last-instr) :index (ssa-form-index last-instr)))
+			(setf (ssa-block-succ block) nil)
+			(setf (ssa-block-cond-jump block) nil))))))))))
 
 (defun ssa-block-change-succ-to-uncond-jump (lambda-ssa block)
   (let* ((succ-index (ssa-block-succ block))
@@ -2592,11 +2655,13 @@
 
 
 (defparameter *copy-prop-1* nil)
-(defparameter *copy-prop-2* nil)
-(defparameter *sccp* nil)
+(defparameter *copy-prop-2* t)
+(defparameter *sccp* t)
+(defparameter *adce* t)
 
 (declaim (ftype (function (t)) clcomp.ssa.opt::do-copy-prop-1))
 (declaim (ftype (function (t)) clcomp.ssa.opt::do-sccp))
+(declaim (ftype (function (t)) clcomp.ssa.opt::do-adce))
 
 ;;; FIXME, insert (GO TAG) at the end of instruction list in blocks that have UNCOND-JUMP
 ;;; FIXME, in SSA-IF form our JUMP is econded as INDEX, replace INDEX with BLOCK LABEL
@@ -2640,13 +2705,13 @@
     (setf *error-on-ssa-touch* nil)
     (construct-ssa lambda-ssa)
     (ssa-reset-original-ir lambda-ssa)
-    (print lambda-ssa)
     (setf *error-on-ir-touch* t)
     (when *copy-prop-1*
       (clcomp.ssa.opt::do-copy-prop-1 lambda-ssa))
     (when *sccp*
       (clcomp.ssa.opt::do-sccp lambda-ssa))
-    (print lambda-ssa)
+    (when *adce*
+      (clcomp.ssa.opt::do-adce lambda-ssa))
     (lower-ir1-lambda lambda-ssa)
     (set-block-virtuals lambda-ssa)
     (when *optimize-redundant-phis*
@@ -4302,8 +4367,8 @@
 #+nil
 (defun generate-lambda-html (form &optional include-asm)
   (let ((lambda-ssa (clcomp-compile nil form)))
-    (when include-asm
-      (debug-lambda-translate-to-asm lambda-ssa))
+    ;; (when include-asm
+    ;;   (debug-lambda-translate-to-asm lambda-ssa))
     (clcomp.ssa-json::ssa-to-json lambda-ssa)
     (uiop::run-program '("/Users/milan/python/lsp-bridge/bin/python3"
 			 "/Users/milan/projects/clcomp/ssa_viz.py"
