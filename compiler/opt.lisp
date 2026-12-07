@@ -123,7 +123,7 @@
     (cssa::named-place place)
     (cssa::immediate-constant place)))
 
-(defstruct ssa-graph def uses index-block flow-edges blocks reachable-blocks successors)
+(defstruct ssa-graph def uses index-block flow-edges blocks reachable-blocks successors folded)
 
 (defun make-default-graph (lambda-ssa)
   (let ((blocks (make-hash-table)))
@@ -135,7 +135,11 @@
 		    :flow-edges (make-hash-table :test 'equal)
 		    :blocks blocks
 		    :reachable-blocks (make-hash-table)
-		    :successors (make-hash-table))))
+		    :successors (make-hash-table)
+		    :folded (make-hash-table))))
+
+(defun ssa-graph-is-folded (ir ssa-graph)
+  (nth-value 1 (gethash (cssa::ssa-form-index ir) (ssa-graph-folded ssa-graph))))
 
 (defun ssa-graph-get-use (graph v)
   (gethash v (ssa-graph-uses graph)))
@@ -145,8 +149,13 @@
 	(gethash v (ssa-graph-uses graph))))
 
 (defun ssa-graph-add-def (graph v def-form)
-  (push def-form
-	(gethash v (ssa-graph-def graph))))
+  (when (gethash v (ssa-graph-def graph))
+    (error "Cant have more than 1 DEF"))
+  (setf (gethash v (ssa-graph-def graph))
+	def-form))
+
+(defun ssa-graph-get-def (graph v)
+  (gethash v (ssa-graph-def graph)))
 
 (defun ssa-graph-connect-ir-block (graph index block-index)
   (setf (gethash index (ssa-graph-index-block graph)) block-index))
@@ -585,34 +594,10 @@
 	   (go start)
 
 	 end)))
-    
-    (sccp-rewrite lambda-ssa ssa-graph lattice-map)))
+    (sccp-rewrite lambda-ssa ssa-graph lattice-map)
+    ssa-graph))
 
 ;;; DCE
-
-(defun collect-from-succ-block (path b lambda-ssa)
-  (declare (optimize debug))
-  (let ((predecessors (cssa::ssa-block-get-predecessors-blocks b lambda-ssa)))
-    (if predecessors
-        (let ((res nil))
-          (dolist (pb predecessors)
-            (let ((idx (cssa::ssa-block-index pb)))
-              (unless (member idx path)
-                (let ((paths (collect-from-succ-block (cons idx path) pb lambda-ssa)))
-                  (setf res (append res paths))))))
-          res)
-        (list path))))
-
-(defun collect-exit-paths (lambda-ssa)
-  (declare (optimize debug))
-  (let ((term-blocks (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
-        (res nil))
-    (dolist (tb term-blocks)
-      (let ((paths (collect-from-succ-block (list (cssa::ssa-block-index tb)) tb lambda-ssa)))
-        (setf res (append res paths))))
-    (print (list 'result res))
-    res))
-
 
 (defun reachable-blocks-dfs (start-block lambda-ssa reached &optional res)
   (declare (optimize debug))
@@ -665,6 +650,7 @@
   pdoms)
 
 ;;; FIXME, irreducible loops that doesn't reach RETURN block
+;;; https://en.wikipedia.org/wiki/Dominator_(graph_theory)
 (defun build-post-dominators (lambda-ssa)
   (declare (optimize debug))
   (let* ((term-blocks (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
@@ -679,7 +665,7 @@
       (setf (cssa::ssa-block-succ tb) virtual-block-index))
     ;; initialize pdom
     (let ((reachable-blocks (reachable-blocks-bfs virtual-exit-block lambda-ssa (make-hash-table))))
-      (print (list 'reachable-blocks reachable-blocks))
+      ;; (print (list 'reachable-blocks reachable-blocks))
       (setf (gethash virtual-block-index pdom) 1) ;; virtual block is first in all-blocks
       (let* ((all-blocks (cons virtual-block-index reachable-blocks))
 	     (blocks-len (length all-blocks))
@@ -699,19 +685,130 @@
 			   (index 0))
 		       (dolist (rb all-blocks)
 			 (when (= (ldb (byte 1 index) v) 1)
-			   (when (/= rb virtual-block-index)
+			   (when (and (/= rb virtual-block-index)
+				      (/= rb k))
 			     (push rb dominators)))
 			 (incf index))
 		       (setf (gethash k doms-map) (reverse dominators))))
 		   pds)
-	  (maphash (lambda (k v)
-		     (print (list 'block k 'dominators v)))
-		   doms-map)
 	  doms-map)))))
 
-(defun do-adce (lambda-ssa)
-  ;; (collect-exit-paths lambda-ssa)
-  (build-post-dominators lambda-ssa))
+;;; immediate pdom is just a post dom that has most post dominators (futher from the EXIT block, most post dominators)
+(defun make-immediate-pdoms (pdoms)
+  (let ((ipdoms (make-hash-table)))
+    (maphash (lambda (k v)
+	       (if v
+		   (let ((ipdom (if (= 1 (length v))
+				    (first v)
+				    (first (sort v #'> :key (lambda (dom)
+							      (length (gethash dom pdoms))))))))
+		     (setf (gethash k ipdoms) ipdom))
+		   (setf (gethash k ipdoms) nil)))
+	     pdoms)
+    ipdoms))
+
+;;;Reverse Dominance Frontiers
+(defun build-rdf (ipdoms lambda-ssa)
+  (declare (optimize debug))
+  (let ((rdf (make-hash-table)))
+    (dolist (k (clcomp::hash-keys ipdoms))
+      (setf (gethash k rdf) nil))
+    (let ((blocks (clcomp::hash-keys ipdoms)))
+      (print (list 'blocks blocks))
+      (dolist (bi blocks)
+	(let* ((b (cssa::ssa-find-block-by-index lambda-ssa bi))
+	       (successors (cssa::ssa-block-successors-indexes b)))
+	  (print (list 'bi bi 'succ successors))
+	  (when (> (length successors) 1)
+	    (dolist (succ successors)
+	      (let ((runner succ))
+		(tagbody start
+		   (when (and runner
+			      (and (gethash bi ipdoms)
+				   (/= runner (gethash bi ipdoms))))
+		     (push bi (gethash runner rdf))
+		     (setf runner (gethash runner ipdoms))
+		     (go start)))))))))
+    rdf))
+
+
+(defstruct adce-live-set live new-live (added (make-hash-table)))
+
+(defun als-add-live (als ir)
+  (push ir (adce-live-set-live als))
+  (setf (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)) t))
+
+(defun als-added-p (als ir)
+  (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)))
+
+(defun als-add-new (als ir)
+  (push ir (adce-live-set-new-live als))
+  (setf (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)) t))
+
+(defun als-switch-live (als)
+  (setf (adce-live-set-live als)
+	(adce-live-set-new-live als))
+  (setf (adce-live-set-new-live als) nil)
+  (adce-live-set-live als))
+
+(defun collect-live-inst (lambda-ssa als ssa-graph)
+  (dolist (b (cssa::lambda-ssa-blocks lambda-ssa))
+    (dolist (ssa (cssa::ssa-block-ssa b))
+      (unless (ssa-graph-is-folded ssa ssa-graph)
+	(typecase ssa
+	  ((or cssa::ir1-ssa-fun-call cssa::ir1-ssa-mv-return cssa::ssa-vop)
+	   (als-add-live als ssa))
+	  (otherwise)))))
+  als)
+
+(defun propagate-live (lambda-ssa als ssa-graph)
+  (declare (optimize debug)
+	   (ignore lambda-ssa))
+  (let ((live-blocks (make-hash-table)))
+    (tagbody start
+       (dolist (ir (adce-live-set-live als))
+	 (etypecase ir
+	   (cssa::phi
+	    (unless (cssa::get-phi-place-reduced-value (cssa::phi-place ir))
+	      (let ((operand-blocks (cssa::phi-operands-blocks ir)))
+		(dolist (ob operand-blocks)
+		  (setf (gethash ob live-blocks) t)))))
+	   (cssa::ssa-form-rw
+	    (let* ((rws (cssa::ssa-form-rw-reads-writes ir))
+		   (reads (mapcar #'get-place (first rws)))
+		   (ir-block (ssa-graph-get-ir-block-index ssa-graph ir)))
+	      (setf (gethash ir-block live-blocks) t)
+	      (dolist (r reads)
+		(when (cssa::named-place-p r)
+		  (let ((r-def-ir (ssa-graph-get-def ssa-graph r)))
+		    (unless (als-added-p als r-def-ir)
+		      (als-add-new als r-def-ir)))))))))
+       (when (als-switch-live als)
+	 (go start))))
+  als)
+
+(defun adce-rewrite (lambda-ssa als ssa-graph))
+
+(defun do-adce (lambda-ssa &optional ssa-graph)
+  (declare (optimize debug))
+  (let* ((ssa-graph (or ssa-graph (init-ssa-graph lambda-ssa)))
+	 (pdoms (build-post-dominators lambda-ssa))
+	 (ipdoms (make-immediate-pdoms pdoms))
+	 (rdf (build-rdf ipdoms lambda-ssa))
+	 (als (collect-live-inst lambda-ssa (make-adce-live-set) ssa-graph))
+	 (als (propagate-live lambda-ssa als ssa-graph)))
+    (maphash (lambda (k v)
+	       (print (list 'block k 'dominators v)))
+	     pdoms)
+    (maphash (lambda (k v)
+	       (print (list 'block k 'immediate-dominator v)))
+	     ipdoms)
+    (maphash (lambda (k v)
+	       (print (list 'block k 'rdf v)))
+	     rdf)
+    (print (list 'live-set  'als als))
+    (break)
+    (adce-rewrite lambda-ssa als ssa-graph)))
 
 ;;; TODO
 ;;; GVN

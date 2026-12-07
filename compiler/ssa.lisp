@@ -2661,7 +2661,7 @@
 
 (declaim (ftype (function (t)) clcomp.ssa.opt::do-copy-prop-1))
 (declaim (ftype (function (t)) clcomp.ssa.opt::do-sccp))
-(declaim (ftype (function (t)) clcomp.ssa.opt::do-adce))
+(declaim (ftype (function (t t)) clcomp.ssa.opt::do-adce))
 
 ;;; FIXME, insert (GO TAG) at the end of instruction list in blocks that have UNCOND-JUMP
 ;;; FIXME, in SSA-IF form our JUMP is econded as INDEX, replace INDEX with BLOCK LABEL
@@ -2708,10 +2708,11 @@
     (setf *error-on-ir-touch* t)
     (when *copy-prop-1*
       (clcomp.ssa.opt::do-copy-prop-1 lambda-ssa))
-    (when *sccp*
-      (clcomp.ssa.opt::do-sccp lambda-ssa))
-    (when *adce*
-      (clcomp.ssa.opt::do-adce lambda-ssa))
+    (let ((ssa-graph
+	    (when *sccp*
+	      (clcomp.ssa.opt::do-sccp lambda-ssa))))
+      (when *adce*
+	(clcomp.ssa.opt::do-adce lambda-ssa ssa-graph)))
     (lower-ir1-lambda lambda-ssa)
     (set-block-virtuals lambda-ssa)
     (when *optimize-redundant-phis*
