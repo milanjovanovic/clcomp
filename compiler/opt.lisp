@@ -207,6 +207,7 @@
   (make-lattice-value :constant 'TOP))
 
 (defun lattice-meet (l1 l2)
+  (declare (ignore l1 l2))
   (error "TODO"))
 
 (defun lattice-value-equal (l1 l2)
@@ -605,7 +606,61 @@
     (sccp-rewrite lambda-ssa ssa-graph lattice-map)
     ssa-graph))
 
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;; DCE
+
+(defun build-successors-map (lambda-ssa)
+  (let ((map (make-hash-table)))
+    (dolist (b (cssa::lambda-ssa-blocks lambda-ssa))
+      (setf (gethash (cssa::ssa-block-index b) map) (cssa::ssa-block-successors-indexes b)))
+    map))
+
+(defun find-sink-sccs (sccs succ-map)
+  (let (sinks)
+    (dolist (scc sccs)
+      (block sink-check
+	(dolist (node scc)
+	  (when (set-difference (gethash node succ-map) scc)
+	    (return-from sink-check)))
+	(push scc sinks)))
+    sinks))
+
+(defun make-virtual-exit-block (block-index term-blocks lambda-ssa)
+  (let ((virtual-exit-block (cssa::make-ssa-block :index block-index)))
+    (setf (cssa::ssa-block-predecessors virtual-exit-block) (mapcar #'cssa::ssa-block-index term-blocks))
+    (setf (gethash block-index (cssa::lambda-ssa-blocks-index lambda-ssa)) virtual-exit-block)))
+
+(defun connect-term-blocks-to-virt-exit (term-blocks virtual-block-index)
+  (dolist (tb term-blocks)
+    (assert (null (cssa::ssa-block-succ tb)))
+    (setf (cssa::ssa-block-succ tb) virtual-block-index)))
+
+(defun connect-sccs-to-exit (sink-sccs-block lambda-ssa exit-block-index)
+  (declare (optimize debug))
+  (dolist (bi sink-sccs-block)
+    (let* ((b (cssa::ssa-find-block-by-index lambda-ssa bi)))
+      (assert b)
+      (unless (cssa::ssa-block-succ b)
+	(setf (cssa::ssa-block-succ b) exit-block-index)
+	(return))
+      (unless (cssa::ssa-block-cond-jump b)
+	(setf (cssa::ssa-block-cond-jump b) exit-block-index)
+	(return))
+      (unless (cssa::ssa-block-uncond-jump b)
+	(setf (cssa::ssa-block-uncond-jump b) exit-block-index)))))
+
+(defun disconnect-sccs-from-exit (blocks lambda-ssa exit-block-index)
+  (dolist (bi blocks)
+    (let* ((b (cssa::ssa-find-block-by-index lambda-ssa bi)))
+      (assert b)
+      (when (= exit-block-index (cssa::ssa-block-succ b))
+	(setf (cssa::ssa-block-succ b) nil)
+	(return))
+      (when (= exit-block-index (cssa::ssa-block-cond-jump b))
+	(setf (cssa::ssa-block-cond-jump b) nil)
+	(return))
+      (when (= exit-block-index (cssa::ssa-block-uncond-jump b))
+	(setf (cssa::ssa-block-uncond-jump b) nil)))))
 
 (defun reachable-blocks-dfs (start-block lambda-ssa reached &optional res)
   (declare (optimize debug))
@@ -616,7 +671,7 @@
 	    (unless (gethash p reached)
 	      (setf (gethash p reached) t)
 	      (setf res
-		    (reachable-blocks (cssa::ssa-find-block-by-index lambda-ssa p) lambda-ssa reached (cons p res)))))
+		    (reachable-blocks-dfs (cssa::ssa-find-block-by-index lambda-ssa p) lambda-ssa reached (cons p res)))))
 	  res)
 	res)))
 
@@ -657,20 +712,13 @@
    exit)
   pdoms)
 
-;;; FIXME, irreducible loops that doesn't reach RETURN block
+;;; FIXME, irreducible loops that doesn't reach RETURN block - DONE ?
 ;;; https://en.wikipedia.org/wiki/Dominator_(graph_theory)
-(defun build-post-dominators (lambda-ssa)
+(defun build-post-dominators (lambda-ssa virtual-exit-block)
   (declare (optimize debug))
-  (let* ((term-blocks (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
-	 (virtual-block-index (1+ (apply #'max (mapcar #'cssa::ssa-block-index (cssa::lambda-ssa-blocks lambda-ssa)))))
-	 (virtual-exit-block (cssa::make-ssa-block :index virtual-block-index))
-	 (pdom (make-hash-table))
-	 (identity-pdoms (make-hash-table)))
-    (setf (cssa::ssa-block-predecessors virtual-exit-block) (mapcar #'cssa::ssa-block-index term-blocks))
-    (setf (gethash virtual-block-index (cssa::lambda-ssa-blocks-index lambda-ssa)) virtual-exit-block)
-    (dolist (tb term-blocks)
-      (assert (null (cssa::ssa-block-succ tb)))
-      (setf (cssa::ssa-block-succ tb) virtual-block-index))
+  (let* ((pdom (make-hash-table))
+	 (identity-pdoms (make-hash-table))
+	 (virtual-block-index (cssa::ssa-block-index virtual-exit-block)))
     ;; initialize pdom
     (let ((reachable-blocks (reachable-blocks-bfs virtual-exit-block lambda-ssa (make-hash-table))))
       ;; (print (list 'reachable-blocks reachable-blocks))
@@ -775,7 +823,6 @@
 	  (otherwise)))))
   als)
 
-
 (defun handle-rdfs (b rdf lambda-ssa)
   (let ((live-instr nil)
 	(rdfsb (get-rdf rdf b)))
@@ -793,9 +840,15 @@
       (when (cssa::ssa-if-p maybe-if)
 	maybe-if))))
 
-(defun propagate-live (lambda-ssa als rdf ssa-graph)
+(defun propagate-live (lambda-ssa als rdf ssa-graph sink-sccs-block)
   (declare (optimize debug))
   (let ((live-blocks (make-hash-table)))
+    (dolist (sb sink-sccs-block)
+      (unless (gethash sb live-blocks)
+	(setf (gethash sb live-blocks) t)
+	;; RDF block handling
+	(dolist (instr (handle-rdfs sb rdf lambda-ssa))
+	  (als-add-new als instr))))
     (tagbody start
        (dolist (ir (adce-live-set-live als))
 	 (etypecase ir
@@ -831,16 +884,33 @@
 	 (go start)))
     (values als live-blocks)))
 
-(defun adce-rewrite (lambda-ssa als ssa-graph))
+(defun adce-rewrite (lambda-ssa als ssa-graph live-blocks)
+  (list lambda-ssa als ssa-graph live-blocks))
 
 (defun do-adce (lambda-ssa ssa-graph)
   (declare (optimize debug))
   (let* ((ssa-graph (or ssa-graph (init-ssa-graph lambda-ssa)))
-	 (pdoms (build-post-dominators lambda-ssa))
+	 (block-indexes (mapcar #'cssa::ssa-block-index (cssa::lambda-ssa-blocks lambda-ssa)))
+	 (term-blocks (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
+	 (virt-exit-block-index (1+ (apply #'max block-indexes)))
+	 (virtual-exit-block (make-virtual-exit-block virt-exit-block-index term-blocks lambda-ssa))
+	 (blocks-succ-map (build-successors-map lambda-ssa))
+	 (sccs (cssa::compute-scc blocks-succ-map block-indexes))
+	 (sink-sccs (find-sink-sccs sccs blocks-succ-map))
+	 ;; exit nodes will create single node SCC, remove it
+	 (sink-sccs (remove-if (lambda (scc)
+				 (and (= 1 (length scc))
+				      (find (first scc) term-blocks :key #'cssa::ssa-block-index)))
+			       sink-sccs))
+	 (sink-sccs-block (mapcar #'first sink-sccs))
+	 (_ (connect-sccs-to-exit sink-sccs-block lambda-ssa virt-exit-block-index))
+	 (pdoms (build-post-dominators lambda-ssa virtual-exit-block))
 	 (ipdoms (make-immediate-pdoms pdoms))
 	 (rdf (build-rdf ipdoms lambda-ssa))
 	 (als (collect-live-inst lambda-ssa (make-adce-live-set) ssa-graph)))
-    (multiple-value-bind (als live-blocks) (propagate-live lambda-ssa als rdf ssa-graph)
+    (declare (ignore _))
+    (multiple-value-bind (als live-blocks) (propagate-live lambda-ssa als rdf ssa-graph sink-sccs-block)
+      (break)
       (maphash (lambda (k v)
 		 (print (list 'block k 'dominators v)))
 	       pdoms)
@@ -850,10 +920,12 @@
       (maphash (lambda (k v)
 		 (print (list 'block k 'rdf v)))
 	       rdf)
-      (adce-rewrite lambda-ssa als ssa-graph)
+      (adce-rewrite lambda-ssa als ssa-graph live-blocks)
       ;; remove fake exit block
       (dolist (b (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
-	(setf (cssa::ssa-block-succ b) nil)))))
+	(setf (cssa::ssa-block-succ b) nil))
+      ;; remove fake exit block from sink sccs
+      (disconnect-sccs-from-exit sink-sccs-block lambda-ssa virt-exit-block-index))))
 
 ;;; TODO
 ;;; GVN
@@ -865,5 +937,22 @@
 			      (if a
 				  (setf b 1)
 				  (setf b 2))
-			      b
-			      )))
+			      b)))
+
+#+nil
+(defun test1 ()
+  (let ((nodes (list 0 1 2 3 4 5 6 7 8 9))
+	(s (make-hash-table)))
+    (setf (gethash 0 s) (list 1 4))
+    (setf (gethash 1 s) (list 2))
+    (setf (gethash 2 s) (list 1 3))
+    (setf (gethash 3 s) (list))
+    (setf (gethash 4 s) (list 5 6))
+    (setf (gethash 5 s) (list 6))
+    (setf (gethash 6 s) (list 5))
+    (setf (gethash 7 s) (list 7))
+    (setf (gethash 8 s) (list 9))
+    (setf (gethash 9 s) (list 8))
+    (let ((sccs (cssa::compute-scc s nodes)))
+      (print sccs)
+      (find-sink-sccs sccs s))))
