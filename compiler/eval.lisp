@@ -44,6 +44,9 @@
 			  (apply '%%compiler-defun (rest exp))
 			  (%compiler-load-time-eval exp)))
       (%%compiler-defparameter (apply '%%compiler-defparameter (list (second (second exp)))))
+      (%%define-known-fun (progn
+			    (apply '%%defknown (rest exp))
+			    (%compiler-load-time-eval exp)))
       (otherwise (error "Unknown !")))))
 
 (defun clcomp-eval (exp)

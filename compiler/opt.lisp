@@ -528,11 +528,19 @@
 	    (assert (find (cssa::ssa-block-index succ-block) unreachable))))))
     unreachable))
 
+;;; We need to set FOLDED in every PHI because of intervals calculation
+(defun fold-phi (lambda-ssa phi-place)
+  (let ((phi (cssa::lambda-ssa-find-phi lambda-ssa phi-place)))
+    (assert phi)
+    (setf (cssa::phi-folded phi) t)))
+
 (defun rewrite-instructions (lambda-ssa graph lattice-map)
   (declare (optimize debug))
   (let ((constant-places (get-constant-places lattice-map)))
     (when constant-places
       (dolist (place constant-places)
+	(when (cssa::phi-place-p place)
+	  (fold-phi lambda-ssa place))
 	(let ((usage (ssa-graph-get-use graph place)))
 	  ;; (sccp-debug-print place usage)
 	  (dolist (ir usage)
@@ -731,6 +739,8 @@
 		     (go start)))))))))
     rdf))
 
+(defun get-rdf (rdf block)
+  (gethash block rdf))
 
 (defstruct adce-live-set live new-live (added (make-hash-table)))
 
@@ -739,11 +749,15 @@
   (setf (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)) t))
 
 (defun als-added-p (als ir)
-  (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)))
+  (etypecase ir
+    (cssa::phi (gethash (cssa::phi-place ir) (adce-live-set-added als)))
+    (cssa::ssa-form (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)))))
 
 (defun als-add-new (als ir)
   (push ir (adce-live-set-new-live als))
-  (setf (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)) t))
+  (etypecase ir
+    (cssa::phi (setf (gethash (cssa::phi-place ir) (adce-live-set-added als)) t))
+    (cssa::ssa-form (setf (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)) t))))
 
 (defun als-switch-live (als)
   (setf (adce-live-set-live als)
@@ -761,9 +775,26 @@
 	  (otherwise)))))
   als)
 
-(defun propagate-live (lambda-ssa als ssa-graph)
-  (declare (optimize debug)
-	   (ignore lambda-ssa))
+
+(defun handle-rdfs (b rdf lambda-ssa)
+  (let ((live-instr nil)
+	(rdfsb (get-rdf rdf b)))
+    (dolist (rbi rdfsb)
+      (let* ((rb (cssa::ssa-find-block-by-index lambda-ssa rbi))
+	     (if-instr (first  (cssa::ssa-block-ir-last-cons rb))))
+	(assert (cssa::ssa-if-p if-instr))
+	(push if-instr live-instr)))
+    live-instr))
+
+(defun phi-pred-block-maybe-branch (bi lambda-ssa)
+  (let ((block (cssa::ssa-find-block-by-index bi lambda-ssa)))
+    (assert block)
+    (let ((maybe-if (first (cssa::ssa-block-ir-last-cons block))))
+      (when (cssa::ssa-if-p maybe-if)
+	maybe-if))))
+
+(defun propagate-live (lambda-ssa als rdf ssa-graph)
+  (declare (optimize debug))
   (let ((live-blocks (make-hash-table)))
     (tagbody start
        (dolist (ir (adce-live-set-live als))
@@ -772,43 +803,67 @@
 	    (unless (cssa::get-phi-place-reduced-value (cssa::phi-place ir))
 	      (let ((operand-blocks (cssa::phi-operands-blocks ir)))
 		(dolist (ob operand-blocks)
-		  (setf (gethash ob live-blocks) t)))))
+		  (unless (gethash ob live-blocks)
+		    (setf (gethash ob live-blocks) t)
+		    ;; RDF block handling
+		    (dolist (instr (handle-rdfs ob rdf lambda-ssa))
+		      (als-add-new als instr))
+		    ;; if predecessor block has branch instruction (SSA-IF) we need to mark it live
+		    (let ((if-instr (phi-pred-block-maybe-branch ob lambda-ssa)))
+		      (when (and if-instr
+				 (not (als-added-p als if-instr)))
+			(als-add-new als if-instr))))))))
 	   (cssa::ssa-form-rw
 	    (let* ((rws (cssa::ssa-form-rw-reads-writes ir))
 		   (reads (mapcar #'get-place (first rws)))
 		   (ir-block (ssa-graph-get-ir-block-index ssa-graph ir)))
-	      (setf (gethash ir-block live-blocks) t)
+	      (unless (gethash ir-block live-blocks)
+		(setf (gethash ir-block live-blocks) t)
+		;; RDF block handling
+		(dolist (instr (handle-rdfs ir-block rdf lambda-ssa))
+		  (als-add-new als instr )))
 	      (dolist (r reads)
 		(when (cssa::named-place-p r)
 		  (let ((r-def-ir (ssa-graph-get-def ssa-graph r)))
 		    (unless (als-added-p als r-def-ir)
 		      (als-add-new als r-def-ir)))))))))
        (when (als-switch-live als)
-	 (go start))))
-  als)
+	 (go start)))
+    (values als live-blocks)))
 
 (defun adce-rewrite (lambda-ssa als ssa-graph))
 
-(defun do-adce (lambda-ssa &optional ssa-graph)
+(defun do-adce (lambda-ssa ssa-graph)
   (declare (optimize debug))
   (let* ((ssa-graph (or ssa-graph (init-ssa-graph lambda-ssa)))
 	 (pdoms (build-post-dominators lambda-ssa))
 	 (ipdoms (make-immediate-pdoms pdoms))
 	 (rdf (build-rdf ipdoms lambda-ssa))
-	 (als (collect-live-inst lambda-ssa (make-adce-live-set) ssa-graph))
-	 (als (propagate-live lambda-ssa als ssa-graph)))
-    (maphash (lambda (k v)
-	       (print (list 'block k 'dominators v)))
-	     pdoms)
-    (maphash (lambda (k v)
-	       (print (list 'block k 'immediate-dominator v)))
-	     ipdoms)
-    (maphash (lambda (k v)
-	       (print (list 'block k 'rdf v)))
-	     rdf)
-    (print (list 'live-set  'als als))
-    (break)
-    (adce-rewrite lambda-ssa als ssa-graph)))
+	 (als (collect-live-inst lambda-ssa (make-adce-live-set) ssa-graph)))
+    (multiple-value-bind (als live-blocks) (propagate-live lambda-ssa als rdf ssa-graph)
+      (maphash (lambda (k v)
+		 (print (list 'block k 'dominators v)))
+	       pdoms)
+      (maphash (lambda (k v)
+		 (print (list 'block k 'immediate-dominator v)))
+	       ipdoms)
+      (maphash (lambda (k v)
+		 (print (list 'block k 'rdf v)))
+	       rdf)
+      (adce-rewrite lambda-ssa als ssa-graph)
+      ;; remove fake exit block
+      (dolist (b (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
+	(setf (cssa::ssa-block-succ b) nil)))))
 
 ;;; TODO
 ;;; GVN
+
+#+nil 
+(cssa::clcomp-compile nil '(lambda ()
+			    (let ((a t)
+				  (b nil))
+			      (if a
+				  (setf b 1)
+				  (setf b 2))
+			      b
+			      )))

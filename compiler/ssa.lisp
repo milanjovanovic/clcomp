@@ -318,6 +318,9 @@
   (or (typep ir 'ssa-return)
       (typep ir 'ir1-ssa-mv-return)))
 
+(defun lambda-ssa-find-phi (lambda-ssa phi-place)
+  (gethash phi-place (lambda-ssa-all-phis lambda-ssa)))
+
 (defun lambda-add-fixup (fixup lambda-ssa)
   (push fixup (lambda-ssa-fixups lambda-ssa)))
 
@@ -1792,7 +1795,7 @@
 ;;; value numbering
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(defstruct phi operands operands-blocks incomplete variable place block-index)
+(defstruct phi operands operands-blocks incomplete variable place block-index folded)
 
 (defun phi-add-operand (phi operand lambda-ssa block-index)
   (when (phi-place-p operand)
@@ -2755,7 +2758,7 @@
       (select-and-mark-loop-end block lambda-ssa))))
 
 (defun cbo-visit (block previous-block lambda-ssa visited active)
-  (declare (optimize (debug 3) (speed 0)))
+  #.*fun-optimize-level*
   (debug-print "CBO-VISIT " (ssa-block-index block))
   (let* ((index (ssa-block-index block))
 	 (b-visited (gethash index visited))
@@ -2793,7 +2796,7 @@
 ;;; "Linear Scan Register Allocation for the Java HotSpotTM Client Compiler"
 ;;; based on block loop index weight 
 (defun compute-block-order (lambda-ssa)
-  (declare (optimize (debug 3) (safety 3) (speed 0)))
+  #.*fun-optimize-level*
   (let ((visited (make-hash-table))
 	(active (make-hash-table))
 	(*block-header-counter* 0))
@@ -3240,7 +3243,8 @@
     (setf (ssa-block-live-in block) nil)
     (setf (ssa-block-live-out block) nil)
     (dolist (phi (ssa-block-phis block))
-      (when (phi-p phi)
+      (when (and (phi-p phi)
+		 (not (phi-folded phi)))
 	(let ((reduced-place (get-phi-place-reduced-value (phi-place phi))))
 	  ;; NOTE, this can't happen tough, GET-PHI-PLACE-REDUCED-VALUE is recursive
 	  (assert (null (get-phi-place-reduced-value reduced-place)))
@@ -4257,7 +4261,8 @@
        (translate-return ir translator alloc sblock lambda-ssa))
       (maybe-mv-adjust-stack (apply #'emit-ir-assembly translator alloc
 				    (clcomp::maybe-mv-adjust-stack-generator)))
-      (ssa-embedded-instr (emit-ir-assembly translator alloc (ssa-embedded-instr-instruction ir))))))
+      (ssa-embedded-instr (emit-ir-assembly translator alloc (ssa-embedded-instr-instruction ir)))
+      (ssa-nop ))))
 
 (defun translate-to-asm (lambda-ssa alloc)
   (let ((translator (make-ir2asm-translator)))

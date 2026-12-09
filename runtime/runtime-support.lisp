@@ -53,3 +53,10 @@
 ;; FIXME, use MEMBER
 (defun %%struct-layout-has-type (type layout)
   (find type layout))
+
+(defun %%defknown (fun metadata type-sig)
+  (setf *known-funs* (cons (list fun metadata type-sig)
+			   *known-funs*)))
+
+(defun get-known-fun-meta (fun)
+  (assoc fun *known-funs*))

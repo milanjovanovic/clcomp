@@ -3,11 +3,27 @@
 
 (defparameter *macros* (make-hash-table))
 
-;;; TODO
-;;; look at DEFSTRUCT macro and how it expand into EVAL-WHEN
-(defun macro-def-known-fun (data)
-  data)
-(setf (gethash 'def-known-fun *macros*) 'def-known-fun)
+;;; form of this macro mostly stolen from SBCL (with the metadata names)
+;;; metadata names stolen from SBCL
+;;;
+;;; FOLDABLE (can constant fold, can't DCE if unised though, (/ 1 0))
+;;; FLUSHABLE (no side effects, can allocate, can DCE if unused) (SBCL has UNSAFE-FLUSHABLE, same as FLUSHABLE but it can signal an error
+;;; MOVABLE (doesn't depend on global state and no side effects, can be reordered if used, can GVN)
+;;;
+(defun macro-defknown (form)
+  (let* ((eval-form nil)
+	 (funs-form (second form))
+	 (funs (if (listp funs-form) funs-form (list funs-form)))
+	 (type-sig (third form))
+	 (metadata (fourth form) ))
+    (dolist (f funs)
+      (setf eval-form (append eval-form (list (list '%%defknown (list 'quote f)
+						    (list 'quote metadata)
+						    (list 'quote type-sig))))))
+    (list 'progn
+	  (list 'eval-when (list ':compile-toplevel)
+		(cons 'progn eval-form)))))
+(setf (gethash 'defknown *macros*) 'macro-defknown)
 
 (defun macro-defparameter (form)
   (list 'progn
