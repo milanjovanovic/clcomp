@@ -770,11 +770,9 @@
     (dolist (k (clcomp::hash-keys ipdoms))
       (setf (gethash k rdf) nil))
     (let ((blocks (clcomp::hash-keys ipdoms)))
-      (print (list 'blocks blocks))
       (dolist (bi blocks)
 	(let* ((b (cssa::ssa-find-block-by-index lambda-ssa bi))
 	       (successors (cssa::ssa-block-successors-indexes b)))
-	  (print (list 'bi bi 'succ successors))
 	  (when (> (length successors) 1)
 	    (dolist (succ successors)
 	      (let ((runner succ))
@@ -801,6 +799,9 @@
     (cssa::phi (gethash (cssa::phi-place ir) (adce-live-set-added als)))
     (cssa::ssa-form (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)))))
 
+(defun als-is-live (als ir)
+  (gethash (cssa::ssa-form-index ir) (adce-live-set-added als)))
+
 (defun als-add-new (als ir)
   (push ir (adce-live-set-new-live als))
   (etypecase ir
@@ -818,8 +819,12 @@
     (dolist (ssa (cssa::ssa-block-ssa b))
       (unless (ssa-graph-is-folded ssa ssa-graph)
 	(typecase ssa
-	  ((or cssa::ir1-ssa-fun-call cssa::ir1-ssa-mv-return cssa::ssa-vop)
+	  ((or cssa::lambda-entry cssa::ir1-ssa-fun-call cssa::ir1-ssa-mv-return cssa::ssa-vop)
 	   (als-add-live als ssa))
+	  ;; FIXME
+	  ;; for now add IR1-SSA-RECEIVE-ARGUMENTS but we should actually split it into CHECK-ARGUMENTS and RECEIVE-ARGUMENTS
+	  ;; so we can completely var binding in RECEIVE-ARGUMENTSA
+	  (cssa::ir1-ssa-receive-arguments (als-add-live als ssa))
 	  (otherwise)))))
   als)
 
@@ -879,13 +884,62 @@
 		(when (cssa::named-place-p r)
 		  (let ((r-def-ir (ssa-graph-get-def ssa-graph r)))
 		    (unless (als-added-p als r-def-ir)
-		      (als-add-new als r-def-ir)))))))))
+		      (als-add-new als r-def-ir)))))))
+	   (cssa::lambda-entry
+	    (let* ((ir-block (ssa-graph-get-ir-block-index ssa-graph ir)))
+	      (unless (gethash ir-block live-blocks)
+		(setf (gethash ir-block live-blocks) t))))))
        (when (als-switch-live als)
 	 (go start)))
     (values als live-blocks)))
 
-(defun adce-rewrite (lambda-ssa als ssa-graph live-blocks)
-  (list lambda-ssa als ssa-graph live-blocks))
+(defun find-first-live-ipdom (start-block live-blocks ipdoms)
+  (let ((start-index start-block))
+    (tagbody start
+       (let ((ipdom (gethash start-index ipdoms)))
+	 (assert ipdom)
+	 (if (gethash ipdom live-blocks)
+	     (return-from find-first-live-ipdom ipdom)
+	     (progn
+	       (setf start-index ipdom)
+	       (go start)))))))
+
+(defun adce-rewrite (lambda-ssa als ssa-graph ipdoms live-blocks)
+  (declare (optimize debug))
+  (let ((new-blocks nil))
+    (dolist (b (cssa::lambda-ssa-blocks lambda-ssa))
+      (when (gethash (cssa::ssa-block-index b) live-blocks)
+	(let ((ssa (cssa::ssa-block-ssa b))
+	      (last-instr (first (cssa::ssa-block-ir-last-cons b)))
+	      (block-index (cssa::ssa-block-index b))
+	      (succ (cssa::ssa-block-succ b))
+	      (cond-jump (cssa::ssa-block-cond-jump b))
+	      (uncond-jump (cssa::ssa-block-uncond-jump b)))
+	  (setf (cssa::ssa-block-ssa b) nil)
+	  (setf (cssa::ssa-block-ir-last-cons b) nil)
+	  (dolist (ir ssa)
+	    (when (als-is-live als ir)
+	      (cssa::emit-ssa-ir ir b)))
+	  (when (> (length (cssa::ssa-block-successors-indexes b)) 1)
+	    (assert (cssa::ssa-if-p last-instr))
+	    (unless (als-is-live als last-instr)
+	      (let* ((live-ipdom (find-first-live-ipdom block-index live-blocks ipdoms)))
+		;; FIXME, maybe ipdom is fall through block so we don't need JUMP ?
+		(setf (cssa::ssa-block-uncond-jump b) live-ipdom)
+		(setf (cssa::ssa-block-succ b) nil)
+		(setf (cssa::ssa-block-cond-jump b) nil)
+		;; FIXME, maybe we need to create a lable
+		;; (cssa::emit-ssa-ir (cssa::make-ssa-go :label 'FIXME)
+		)))
+	  ;; FIXME, we need to rewrite SSA-IF and SSA-GO instructions also
+	  (when (and succ (not (gethash succ live-blocks)))
+	    (setf (cssa::ssa-block-succ b) (find-first-live-ipdom succ live-blocks ipdoms)))
+	  (when (and cond-jump (not (gethash cond-jump live-blocks)))
+	    (setf (cssa::ssa-block-succ b) (find-first-live-ipdom cond-jump live-blocks ipdoms)))
+	  (when (and uncond-jump (not (gethash uncond-jump live-blocks)))
+	    (setf (cssa::ssa-block-succ b) (find-first-live-ipdom uncond-jump live-blocks ipdoms))))
+	(push b new-blocks)))
+    (setf (cssa::lambda-ssa-blocks lambda-ssa) (reverse new-blocks))))
 
 (defun do-adce (lambda-ssa ssa-graph)
   (declare (optimize debug))
@@ -910,17 +964,16 @@
 	 (als (collect-live-inst lambda-ssa (make-adce-live-set) ssa-graph)))
     (declare (ignore _))
     (multiple-value-bind (als live-blocks) (propagate-live lambda-ssa als rdf ssa-graph sink-sccs-block)
-      (break)
-      (maphash (lambda (k v)
-		 (print (list 'block k 'dominators v)))
-	       pdoms)
-      (maphash (lambda (k v)
-		 (print (list 'block k 'immediate-dominator v)))
-	       ipdoms)
-      (maphash (lambda (k v)
-		 (print (list 'block k 'rdf v)))
-	       rdf)
-      (adce-rewrite lambda-ssa als ssa-graph live-blocks)
+      ;; (maphash (lambda (k v)
+      ;; 		 (print (list 'block k 'dominators v)))
+      ;; 	       pdoms)
+      ;; (maphash (lambda (k v)
+      ;; 		 (print (list 'block k 'immediate-dominator v)))
+      ;; 	       ipdoms)
+      ;; (maphash (lambda (k v)
+      ;; 		 (print (list 'block k 'rdf v)))
+      ;; 	       rdf)
+      (adce-rewrite lambda-ssa als ssa-graph ipdoms live-blocks)
       ;; remove fake exit block
       (dolist (b (remove-if-not #'cssa::ssa-block-exit (cssa::lambda-ssa-blocks lambda-ssa)))
 	(setf (cssa::ssa-block-succ b) nil))
@@ -956,3 +1009,18 @@
     (let ((sccs (cssa::compute-scc s nodes)))
       (print sccs)
       (find-sink-sccs sccs s))))
+
+
+#+nil
+(cssa::clcomp-compile nil '(lambda ()  (declare (optimize (speed 3)))
+			    (let ((a t) (c nil)
+				  (b nil))
+			      (if a
+				  (if c 
+				      (setf b 1)
+				      (setf b 2))
+				  (if c
+				      (setf b 3)
+				      (setf b 4)))
+			      b)))
+

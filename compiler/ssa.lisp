@@ -114,9 +114,9 @@
 
 
 (defun decl-from-declaration-node (dnode)
-  (make-decls :safety (clcomp::declaration-node-safety dnode)
-	      :speed (clcomp::declaration-node-speed dnode)
-	      :debug (clcomp::declaration-node-debug dnode)
+  (make-decls :safety (or (clcomp::declaration-node-safety dnode) 1)
+	      :speed (or (clcomp::declaration-node-speed dnode) 1)
+	      :debug (or (clcomp::declaration-node-debug dnode) 1)
 	      :inline (clcomp::declaration-node-inline dnode)
 	      :types (clcomp::declaration-node-types dnode)
 	      :ignore (clcomp::declaration-node-ignore dnode)
@@ -2709,13 +2709,18 @@
     (construct-ssa lambda-ssa)
     (ssa-reset-original-ir lambda-ssa)
     (setf *error-on-ir-touch* t)
-    (when *copy-prop-1*
-      (clcomp.ssa.opt::do-copy-prop-1 lambda-ssa))
-    (let ((ssa-graph
-	    (when *sccp*
-	      (clcomp.ssa.opt::do-sccp lambda-ssa))))
-      (when *adce*
-	(clcomp.ssa.opt::do-adce lambda-ssa ssa-graph)))
+    ;; FIXME
+    (when (and (> (decls-speed (lambda-ssa-declarations lambda-ssa))
+		  (decls-debug (lambda-ssa-declarations lambda-ssa)))
+	       (> (decls-speed (lambda-ssa-declarations lambda-ssa))
+		  (decls-safety (lambda-ssa-declarations lambda-ssa))))
+      (when *copy-prop-1*
+	(clcomp.ssa.opt::do-copy-prop-1 lambda-ssa))
+      (let ((ssa-graph
+	      (when *sccp*
+		(clcomp.ssa.opt::do-sccp lambda-ssa))))
+	(when *adce*
+	  (clcomp.ssa.opt::do-adce lambda-ssa ssa-graph))))
     (lower-ir1-lambda lambda-ssa)
     (set-block-virtuals lambda-ssa)
     (when *optimize-redundant-phis*
